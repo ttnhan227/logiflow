@@ -8,6 +8,8 @@ class TrackingClient {
     this.client = null;
     this.isConnected = false;
     this.subscriptions = new Map();
+    this.subscriptionHandlers = new Map();
+    this.connectPromise = null;
   }
 
   connect() {
@@ -15,11 +17,23 @@ class TrackingClient {
     if (!getStompAuthToken()) {
       return Promise.reject(new Error('No authentication token available for tracking WebSocket'));
     }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
 
-    return new Promise((resolve, reject) => {
+    this.connectPromise = new Promise((resolve, reject) => {
       const socketUrl = `${backendBaseUrl}/ws/tracking`;
+      let settled = false;
+      let timeoutId = null;
 
-      this.client = new Client({
+      const clearConnectTimer = () => {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      };
+
+      const client = new Client({
         webSocketFactory: () => new SockJS(socketUrl),
         connectHeaders: getStompConnectHeaders(),
         beforeConnect: () => {
@@ -31,42 +45,106 @@ class TrackingClient {
         heartbeatIncoming: 4000,
         heartbeatOutgoing: 4000,
         onConnect: () => {
+          clearConnectTimer();
           this.isConnected = true;
-          resolve();
+          this.connectPromise = null;
+          this.resubscribeAll();
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
         },
         onStompError: (frame) => {
+          clearConnectTimer();
           this.isConnected = false;
-          reject(frame);
+          this.subscriptions.clear();
+          this.connectPromise = null;
+          if (!settled) {
+            settled = true;
+            reject(frame);
+          }
         },
         onWebSocketError: (err) => {
+          clearConnectTimer();
           this.isConnected = false;
-          reject(err);
+          this.subscriptions.clear();
+          this.connectPromise = null;
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        },
+        onWebSocketClose: () => {
+          this.isConnected = false;
+          this.subscriptions.clear();
         },
         onDisconnect: () => {
           this.isConnected = false;
+          this.subscriptions.clear();
+          this.connectPromise = null;
         },
       });
 
-      this.client.activate();
+      this.client = client;
+      client.activate();
 
-      setTimeout(() => {
-        if (!this.isConnected) reject(new Error('WebSocket connection timeout'));
+      timeoutId = setTimeout(() => {
+        if (!this.isConnected && !settled) {
+          settled = true;
+          this.connectPromise = null;
+          client.deactivate();
+          reject(new Error('WebSocket connection timeout'));
+        }
       }, 5000);
     });
+
+    return this.connectPromise;
+  }
+
+  resubscribeAll() {
+    if (!this.client || !this.client.connected) return;
+    for (const sub of this.subscriptions.values()) {
+      try {
+        sub.unsubscribe();
+      } catch {
+        // Stale subscription may already be closed.
+      }
+    }
+    this.subscriptions.clear();
+
+    for (const [topic, onMessage] of this.subscriptionHandlers.entries()) {
+      const sub = this.client.subscribe(topic, (msg) => {
+        try {
+          onMessage(JSON.parse(msg.body));
+        } catch {
+          onMessage(null);
+        }
+      });
+      this.subscriptions.set(topic, sub);
+    }
   }
 
   disconnect() {
+    this.subscriptionHandlers.clear();
     if (this.client) {
-      for (const sub of this.subscriptions.values()) sub.unsubscribe();
+      for (const sub of this.subscriptions.values()) {
+        try {
+          sub.unsubscribe();
+        } catch {
+          // Ignore already-closed subscriptions.
+        }
+      }
       this.subscriptions.clear();
       this.client.deactivate();
       this.isConnected = false;
+      this.connectPromise = null;
     }
   }
 
   subscribeToTripLocation(tripId, onMessage) {
     if (!this.client || !this.isConnected) throw new Error('TrackingClient not connected');
     const topic = `/topic/trips/${tripId}/location`;
+    this.subscriptionHandlers.set(topic, onMessage);
     if (this.subscriptions.has(topic)) return;
 
     const sub = this.client.subscribe(topic, (msg) => {
@@ -82,8 +160,15 @@ class TrackingClient {
 
   unsubscribeTripLocation(tripId) {
     const topic = `/topic/trips/${tripId}/location`;
+    this.subscriptionHandlers.delete(topic);
     const sub = this.subscriptions.get(topic);
-    if (sub) sub.unsubscribe();
+    if (sub) {
+      try {
+        sub.unsubscribe();
+      } catch {
+        // Ignore already-closed subscriptions.
+      }
+    }
     this.subscriptions.delete(topic);
   }
 }

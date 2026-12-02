@@ -24,6 +24,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.messaging.converter.MappingJackson2MessageConverter;
+import org.springframework.messaging.simp.broker.SimpleBrokerMessageHandler;
 import org.springframework.messaging.simp.stomp.StompFrameHandler;
 import org.springframework.messaging.simp.stomp.StompHeaders;
 import org.springframework.messaging.simp.stomp.StompSession;
@@ -84,6 +85,9 @@ class WebSocketAuthAndRoutingIntegrationTest {
 
     @Autowired
     private TripAssignmentRepository tripAssignmentRepository;
+
+    @Autowired
+    private SimpleBrokerMessageHandler simpleBrokerMessageHandler;
 
     private Role customerRole;
     private Role driverRole;
@@ -314,5 +318,72 @@ class WebSocketAuthAndRoutingIntegrationTest {
         ).get(5, TimeUnit.SECONDS);
         assertThat(querySession.isConnected()).isTrue();
         querySession.disconnect();
+    }
+
+    @Test
+    void webSocketHandshakeRejectsDisallowedOriginAndAllowsConfiguredAndNativeOrigins() throws Exception {
+        String adminToken = jwtUtils.generateToken("ws_origin_admin_" + UUID.randomUUID().toString().substring(0, 8), "ADMIN");
+        StompHeaders authHeaders = new StompHeaders();
+        authHeaders.add("Authorization", "Bearer " + adminToken);
+
+        WebSocketStompClient nativeClient = createNativeStompClient();
+        WebSocketStompClient sockJsClient = createSockJsStompClient();
+
+        // 1. Disallowed browser Origin is rejected on both native and SockJS endpoints
+        WebSocketHttpHeaders evilOriginHeaders = new WebSocketHttpHeaders();
+        evilOriginHeaders.setOrigin("https://evil.example");
+
+        assertThatThrownBy(() -> nativeClient.connectAsync(
+                "ws://localhost:" + port + "/ws/notifications-native",
+                evilOriginHeaders,
+                authHeaders,
+                new StompSessionHandlerAdapter() {}
+        ).get(5, TimeUnit.SECONDS)).isInstanceOf(Exception.class);
+
+        assertThatThrownBy(() -> sockJsClient.connectAsync(
+                "http://localhost:" + port + "/ws/tracking",
+                evilOriginHeaders,
+                authHeaders,
+                new StompSessionHandlerAdapter() {}
+        ).get(5, TimeUnit.SECONDS)).isInstanceOf(Exception.class);
+
+        // 2. Configured CORS Origin (http://localhost:5173) is accepted
+        WebSocketHttpHeaders allowedOriginHeaders = new WebSocketHttpHeaders();
+        allowedOriginHeaders.setOrigin("http://localhost:5173");
+
+        StompSession allowedNativeSession = nativeClient.connectAsync(
+                "ws://localhost:" + port + "/ws/notifications-native",
+                allowedOriginHeaders,
+                authHeaders,
+                new StompSessionHandlerAdapter() {}
+        ).get(5, TimeUnit.SECONDS);
+        assertThat(allowedNativeSession.isConnected()).isTrue();
+        allowedNativeSession.disconnect();
+
+        StompSession allowedSockJsSession = sockJsClient.connectAsync(
+                "http://localhost:" + port + "/ws/tracking",
+                allowedOriginHeaders,
+                authHeaders,
+                new StompSessionHandlerAdapter() {}
+        ).get(5, TimeUnit.SECONDS);
+        assertThat(allowedSockJsSession.isConnected()).isTrue();
+        allowedSockJsSession.disconnect();
+
+        // 3. Omitted Origin header (native mobile clients) continues to succeed
+        StompSession noOriginSession = nativeClient.connectAsync(
+                "ws://localhost:" + port + "/ws/notifications-native",
+                new WebSocketHttpHeaders(),
+                authHeaders,
+                new StompSessionHandlerAdapter() {}
+        ).get(5, TimeUnit.SECONDS);
+        assertThat(noOriginSession.isConnected()).isTrue();
+        noOriginSession.disconnect();
+    }
+
+    @Test
+    void simpleBrokerConfiguresTaskSchedulerAndNonZeroHeartbeats() {
+        assertThat(simpleBrokerMessageHandler.getTaskScheduler()).isNotNull();
+        assertThat(simpleBrokerMessageHandler.getHeartbeatValue())
+                .containsExactly(WebSocketConfig.HEARTBEAT_INTERVALS_MS);
     }
 }

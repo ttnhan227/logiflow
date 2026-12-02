@@ -22,10 +22,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.SendTo;
 import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Controller;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -51,11 +55,15 @@ public class GpsTrackingController {
         this(messagingTemplate, driverService, null);
     }
     public static final int MAX_HISTORY_PER_TRIP = 100;
+    public static final int MAX_TRACKED_KEYS = 5_000;
+    public static final long ENTRY_TTL_MS = 2L * 60L * 60L * 1000L; // 2 hours
 
     // In-memory storage for latest driver/trip locations: driverId_tripId -> LocationMessage
     private static final Map<String, LocationMessage> latestLocations = new ConcurrentHashMap<>();
     // In-memory storage for location history: driverId_tripId -> List<LocationMessage>
     private static final Map<String, java.util.List<LocationMessage>> locationHistory = new ConcurrentHashMap<>();
+    // In-memory monotonic timestamp tracker: driverId_tripId -> last accepted epoch ms
+    private static final Map<String, Long> latestTimestamps = new ConcurrentHashMap<>();
 
     public static boolean isValidCoordinate(double latitude, double longitude) {
         if (Double.isNaN(latitude) || Double.isInfinite(latitude) ||
@@ -87,6 +95,53 @@ public class GpsTrackingController {
     public static void clearHistoryForTest() {
         latestLocations.clear();
         locationHistory.clear();
+        latestTimestamps.clear();
+    }
+
+    public static int getTrackedKeyCount() {
+        return latestLocations.size();
+    }
+
+    @Scheduled(fixedDelay = 15L * 60L * 1000L)
+    public void scheduledEvictExpiredEntries() {
+        int evicted = evictExpiredEntries(System.currentTimeMillis(), ENTRY_TTL_MS);
+        if (evicted > 0) {
+            log.debug("Evicted {} expired GPS cache entries", evicted);
+        }
+    }
+
+    public static int evictExpiredEntries(long nowEpochMs, long ttlMs) {
+        int evicted = 0;
+        for (Map.Entry<String, Long> entry : latestTimestamps.entrySet()) {
+            Long ts = entry.getValue();
+            if (ts != null && (nowEpochMs - ts) > ttlMs) {
+                if (latestTimestamps.remove(entry.getKey(), ts)) {
+                    latestLocations.remove(entry.getKey());
+                    locationHistory.remove(entry.getKey());
+                    evicted++;
+                }
+            }
+        }
+        return evicted;
+    }
+
+    public static int evictExcessKeysIfNeeded(int maxKeys) {
+        if (maxKeys < 0 || latestTimestamps.size() <= maxKeys) {
+            return 0;
+        }
+        List<Map.Entry<String, Long>> snapshot = new ArrayList<>(latestTimestamps.entrySet());
+        snapshot.sort(Comparator.comparingLong(e -> e.getValue() != null ? e.getValue() : Long.MIN_VALUE));
+        int toRemove = snapshot.size() - maxKeys;
+        int evicted = 0;
+        for (int i = 0; i < toRemove && i < snapshot.size(); i++) {
+            Map.Entry<String, Long> entry = snapshot.get(i);
+            if (latestTimestamps.remove(entry.getKey(), entry.getValue())) {
+                latestLocations.remove(entry.getKey());
+                locationHistory.remove(entry.getKey());
+                evicted++;
+            }
+        }
+        return evicted;
     }
 
     @MessageMapping("/tracking") // Client sends to /app/tracking
@@ -123,14 +178,32 @@ public class GpsTrackingController {
             log.debug("Processing GPS update - driver: {}, trip: {}, lat: {}, lng: {}",
                 driverId, message.getTripId(), message.getLatitude(), message.getLongitude());
 
-            // Ignore driverId from client, use authenticated one
-            LocationMessage serverMessage = new LocationMessage(driverId, message.getTripId(), message.getLatitude(), message.getLongitude());
+            // Ignore driverId from client, use authenticated one; default timestampMs if omitted
+            long effectiveTimestampMs = message.getTimestampMs() != null
+                    ? message.getTimestampMs()
+                    : System.currentTimeMillis();
+            LocationMessage serverMessage = new LocationMessage(
+                    driverId, message.getTripId(), message.getLatitude(), message.getLongitude(), effectiveTimestampMs);
 
-            // Use a composite key: driverId_tripId
+            // Use a composite key: driverId_tripId; enforce per-key monotonic timestamp atomically
             String key = driverId + "_" + message.getTripId();
-            latestLocations.put(key, serverMessage);
-            // Add to bounded location history
-            appendLocationHistory(key, serverMessage);
+            boolean[] accepted = {false};
+            latestTimestamps.compute(key, (k, previousTs) -> {
+                if (previousTs != null && effectiveTimestampMs < previousTs) {
+                    return previousTs;
+                }
+                accepted[0] = true;
+                latestLocations.put(k, serverMessage);
+                appendLocationHistory(k, serverMessage);
+                return effectiveTimestampMs;
+            });
+
+            if (!accepted[0]) {
+                log.debug("Ignored out-of-order GPS update for key={} (incomingTs={})", key, effectiveTimestampMs);
+                return null;
+            }
+
+            evictExcessKeysIfNeeded(MAX_TRACKED_KEYS);
 
             // Update database for consistency (don't let DB errors break WebSocket)
             try {
@@ -201,13 +274,18 @@ public class GpsTrackingController {
         private String tripId;
         private double latitude;
         private double longitude;
+        private Long timestampMs;
 
         public LocationMessage() {}
         public LocationMessage(String driverId, String tripId, double latitude, double longitude) {
+            this(driverId, tripId, latitude, longitude, null);
+        }
+        public LocationMessage(String driverId, String tripId, double latitude, double longitude, Long timestampMs) {
             this.driverId = driverId;
             this.tripId = tripId;
             this.latitude = latitude;
             this.longitude = longitude;
+            this.timestampMs = timestampMs;
         }
 
         public String getDriverId() { return driverId; }
@@ -218,6 +296,8 @@ public class GpsTrackingController {
         public void setLatitude(double latitude) { this.latitude = latitude; }
         public double getLongitude() { return longitude; }
         public void setLongitude(double longitude) { this.longitude = longitude; }
+        public Long getTimestampMs() { return timestampMs; }
+        public void setTimestampMs(Long timestampMs) { this.timestampMs = timestampMs; }
 
         @Override
         public String toString() {
@@ -226,6 +306,7 @@ public class GpsTrackingController {
                     ", tripId='" + tripId + '\'' +
                     ", latitude=" + latitude +
                     ", longitude=" + longitude +
+                    ", timestampMs=" + timestampMs +
                     '}';
         }
     }

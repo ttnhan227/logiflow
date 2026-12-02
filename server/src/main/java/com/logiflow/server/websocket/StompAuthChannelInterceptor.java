@@ -20,6 +20,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.stereotype.Component;
 
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -107,7 +108,9 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
                 if (username != null && !username.isBlank()
                         && jwtUtils.validateToken(token, username)
                         && JwtHandshakeInterceptor.isAllowedRole(role)) {
-                    setAuthenticatedUser(accessor, username, role);
+                    Date expiration = jwtUtils.extractExpiration(token);
+                    Long expiresAtEpochMs = expiration != null ? expiration.getTime() : null;
+                    setAuthenticatedUser(accessor, username, role, expiresAtEpochMs);
                     return;
                 }
             } catch (Exception e) {
@@ -118,11 +121,15 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
 
         Map<String, Object> attrs = accessor.getSessionAttributes();
         if (attrs != null) {
+            ensureTokenNotExpired(attrs);
             Object username = attrs.get("userId");
             Object role = attrs.get("userRole");
             if (username instanceof String u && !u.isBlank()
                     && role instanceof String r && JwtHandshakeInterceptor.isAllowedRole(r)) {
-                setAuthenticatedUser(accessor, u, r);
+                Long expiresAtEpochMs = attrs.get(JwtHandshakeInterceptor.TOKEN_EXPIRES_AT_ATTR) instanceof Number n
+                        ? n.longValue()
+                        : null;
+                setAuthenticatedUser(accessor, u, r, expiresAtEpochMs);
                 return;
             }
         }
@@ -132,6 +139,7 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
 
     private SessionIdentity requireAuthenticatedIdentity(StompHeaderAccessor accessor) {
         Map<String, Object> attrs = accessor.getSessionAttributes();
+        ensureTokenNotExpired(attrs);
         String username = null;
         String role = null;
         if (attrs != null) {
@@ -261,12 +269,29 @@ public class StompAuthChannelInterceptor implements ChannelInterceptor {
         return new MessageDeliveryException("Forbidden STOMP SUBSCRIBE destination");
     }
 
-    private static void setAuthenticatedUser(StompHeaderAccessor accessor, String username, String role) {
+    private static void ensureTokenNotExpired(Map<String, Object> attrs) {
+        if (attrs == null) {
+            return;
+        }
+        Object rawExpiry = attrs.get(JwtHandshakeInterceptor.TOKEN_EXPIRES_AT_ATTR);
+        if (rawExpiry instanceof Number n && System.currentTimeMillis() >= n.longValue()) {
+            throw new MessageDeliveryException("STOMP session JWT has expired");
+        }
+    }
+
+    private static void setAuthenticatedUser(
+            StompHeaderAccessor accessor,
+            String username,
+            String role,
+            Long expiresAtEpochMs) {
         String normalizedRole = role.trim().toUpperCase();
         Map<String, Object> attrs = accessor.getSessionAttributes();
         if (attrs != null) {
             attrs.put("userId", username);
             attrs.put("userRole", normalizedRole);
+            if (expiresAtEpochMs != null) {
+                attrs.put(JwtHandshakeInterceptor.TOKEN_EXPIRES_AT_ATTR, expiresAtEpochMs);
+            }
         }
         accessor.setUser(new UsernamePasswordAuthenticationToken(
                 username,

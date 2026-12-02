@@ -13,6 +13,8 @@ import com.logiflow.server.repositories.trip_assignment.TripAssignmentRepository
 import com.logiflow.server.websocket.NotificationService;
 import jakarta.transaction.Transactional;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.logiflow.server.services.maps.MapsService;
 import com.logiflow.server.services.admin.SystemSettingsService;
 import com.logiflow.server.services.payment.PaymentService;
@@ -565,12 +567,12 @@ public class DriverServiceImpl implements DriverService {
                         .toList();
 
                 if (!pendingPaymentOrders.isEmpty()) {
-                    String notificationMessage = String.format(
+                    final String notificationMessage = String.format(
                             "Orders delivered and ready for payment review: %s",
                             String.join(", ", pendingPaymentOrders.stream().map(String::valueOf).toArray(String[]::new))
                     );
 
-                    notificationService.broadcastToAdminsWithAction(
+                    runAfterCommit(() -> notificationService.broadcastToAdminsWithAction(
                             "ORDERS_DELIVERED",
                             "INFO",
                             "Orders Delivered - Payment Review Needed",
@@ -578,27 +580,28 @@ public class DriverServiceImpl implements DriverService {
                             "/admin/payment-handling",
                             "Review Orders",
                             tripId
-                    );
+                    ));
                 }
             }
 
             completeTripThroughTripService(tripId);
 
-            notificationService.sendTripNotification(
+            runAfterCommit(() -> notificationService.sendTripNotification(
                     driverId,
                     tripId,
                     "DELIVERY_CONFIRMED",
                     "Delivery for trip #" + tripId + " has been confirmed",
                     TripStatus.COMPLETED
-            );
+            ));
         } else {
-            notificationService.sendTripNotification(
+            final String currentTripStatus = trip.getStatus();
+            runAfterCommit(() -> notificationService.sendTripNotification(
                     driverId,
                     tripId,
                     "DELIVERY_CONFIRMED",
                     "Trip confirmation received. Please ensure all orders are marked as delivered.",
-                    trip.getStatus()
-            );
+                    currentTripStatus
+            ));
         }
     }
 
@@ -706,22 +709,43 @@ public class DriverServiceImpl implements DriverService {
         if (order.getCustomer() == null) {
             return;
         }
-        try {
-            notificationService.notifyOrderDelivered(
-                    order.getCustomer().getUserId(),
-                    order.getOrderId(),
-                    order.getCustomerName(),
-                    order.getDeliveryAddress()
-            );
-        } catch (Exception e) {
-            log.error("Failed to send delivery notification for order #{}: {}", order.getOrderId(), e.getMessage());
-        }
-        if (order.getPaymentStatus() == Order.PaymentStatus.PENDING) {
+        final Integer customerId = order.getCustomer().getUserId();
+        final Integer orderId = order.getOrderId();
+        final String customerName = order.getCustomerName();
+        final String deliveryAddress = order.getDeliveryAddress();
+        final boolean shouldRequestPayment = order.getPaymentStatus() == Order.PaymentStatus.PENDING;
+
+        runAfterCommit(() -> {
             try {
-                paymentService.sendPaymentRequest(order.getOrderId());
+                notificationService.notifyOrderDelivered(
+                        customerId,
+                        orderId,
+                        customerName,
+                        deliveryAddress
+                );
             } catch (Exception e) {
-                log.error("Failed to send payment request for order #{}: {}", order.getOrderId(), e.getMessage());
+                log.error("Failed to send delivery notification for order #{}: {}", orderId, e.getMessage());
             }
+            if (shouldRequestPayment) {
+                try {
+                    paymentService.sendPaymentRequest(orderId);
+                } catch (Exception e) {
+                    log.error("Failed to send payment request for order #{}: {}", orderId, e.getMessage());
+                }
+            }
+        });
+    }
+
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    action.run();
+                }
+            });
+        } else {
+            action.run();
         }
     }
 

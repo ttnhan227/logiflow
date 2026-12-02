@@ -286,6 +286,64 @@ class StompAndGpsAuthorizationIntegrationTest {
     }
 
     @Test
+    void stompSubscribeAndSendRejectExpiredSessionToken() {
+        MessageChannel channel = mock(MessageChannel.class);
+
+        // CONNECT with valid JWT stores tokenExpiresAtEpochMs in sessionAttributes
+        String driverToken = jwtUtils.generateToken(driverA, "DRIVER");
+        StompHeaderAccessor connectAccessor = StompHeaderAccessor.create(StompCommand.CONNECT);
+        connectAccessor.addNativeHeader("Authorization", "Bearer " + driverToken);
+        Map<String, Object> connectAttrs = new HashMap<>();
+        connectAccessor.setSessionAttributes(connectAttrs);
+        connectAccessor.setLeaveMutable(true);
+        Message<?> connectMessage = MessageBuilder.createMessage(new byte[0], connectAccessor.getMessageHeaders());
+
+        assertThat(interceptor.preSend(connectMessage, channel)).isNotNull();
+        assertThat(connectAttrs.get(JwtHandshakeInterceptor.TOKEN_EXPIRES_AT_ATTR))
+                .isInstanceOf(Long.class)
+                .satisfies(exp -> assertThat((Long) exp).isGreaterThan(System.currentTimeMillis()));
+
+        // Expired token in sessionAttributes rejects both SUBSCRIBE and SEND
+        long expiredEpochMs = System.currentTimeMillis() - 1_000L;
+        Message<?> expiredSubscribe = stompMessageWithExpiry(
+                StompCommand.SUBSCRIBE, "/topic/driver/" + driverA, driverA, "DRIVER", expiredEpochMs);
+        Message<?> expiredSend = stompMessageWithExpiry(
+                StompCommand.SEND, "/app/tracking", driverA, "DRIVER", expiredEpochMs);
+
+        assertThatThrownBy(() -> interceptor.preSend(expiredSubscribe, channel))
+                .isInstanceOf(MessageDeliveryException.class)
+                .hasMessageContaining("expired");
+        assertThatThrownBy(() -> interceptor.preSend(expiredSend, channel))
+                .isInstanceOf(MessageDeliveryException.class)
+                .hasMessageContaining("expired");
+
+        // Unexpired token in sessionAttributes remains allowed
+        long futureEpochMs = System.currentTimeMillis() + 60_000L;
+        Message<?> validSubscribe = stompMessageWithExpiry(
+                StompCommand.SUBSCRIBE, "/topic/driver/" + driverA, driverA, "DRIVER", futureEpochMs);
+        Message<?> validSend = stompMessageWithExpiry(
+                StompCommand.SEND, "/app/tracking", driverA, "DRIVER", futureEpochMs);
+
+        assertThat(interceptor.preSend(validSubscribe, channel)).isNotNull();
+        assertThat(interceptor.preSend(validSend, channel)).isNotNull();
+    }
+
+    private Message<?> stompMessageWithExpiry(
+            StompCommand cmd, String destination, String username, String role, long expiresAtEpochMs) {
+        StompHeaderAccessor accessor = StompHeaderAccessor.create(cmd);
+        if (destination != null) {
+            accessor.setDestination(destination);
+        }
+        Map<String, Object> sessionAttrs = new HashMap<>();
+        sessionAttrs.put("userId", username);
+        sessionAttrs.put("userRole", role);
+        sessionAttrs.put(JwtHandshakeInterceptor.TOKEN_EXPIRES_AT_ATTR, expiresAtEpochMs);
+        accessor.setSessionAttributes(sessionAttrs);
+        accessor.setLeaveMutable(true);
+        return MessageBuilder.createMessage(new byte[0], accessor.getMessageHeaders());
+    }
+
+    @Test
     void gpsRestEndpointsEnforceRoleAndOwnership() throws Exception {
         String customerToken = jwtUtils.generateToken(customerA, "CUSTOMER");
         String driverToken = jwtUtils.generateToken(driverA, "DRIVER");

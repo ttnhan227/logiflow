@@ -439,22 +439,28 @@ public class TripServiceImpl implements TripService {
                             order.getOrderStatus() == Order.OrderStatus.IN_TRANSIT) {
                             order.setOrderStatus(Order.OrderStatus.DELIVERED);
                             
-                            // Send delivery notification to customer if customer is associated
+                            // Defer delivery notification and PayPal/SMTP payment request until after commit
                             if (order.getCustomer() != null) {
-                                try {
-                                    notificationService.notifyOrderDelivered(
-                                        order.getCustomer().getUserId(),
-                                        order.getOrderId(),
-                                        order.getCustomerName(),
-                                        order.getDeliveryAddress()
-                                    );
+                                final Integer customerId = order.getCustomer().getUserId();
+                                final Integer deliveredOrderId = order.getOrderId();
+                                final String deliveredCustomerName = order.getCustomerName();
+                                final String deliveredAddress = order.getDeliveryAddress();
+                                runAfterCommit(() -> {
+                                    try {
+                                        notificationService.notifyOrderDelivered(
+                                            customerId,
+                                            deliveredOrderId,
+                                            deliveredCustomerName,
+                                            deliveredAddress
+                                        );
 
-                                    // Send payment request email with PayPal link
-                                    paymentService.sendPaymentRequest(order.getOrderId());
-                                } catch (Exception e) {
-                                    log.error("Failed to send delivery notification/payment request for order #{}: {}",
-                                        order.getOrderId(), e.getMessage());
-                                }
+                                        // Send payment request email with PayPal link (outside DB tx)
+                                        paymentService.sendPaymentRequest(deliveredOrderId);
+                                    } catch (Exception e) {
+                                        log.error("Failed to send delivery notification/payment request for order #{}: {}",
+                                            deliveredOrderId, e.getMessage());
+                                    }
+                                });
                             }
                         }
                     }

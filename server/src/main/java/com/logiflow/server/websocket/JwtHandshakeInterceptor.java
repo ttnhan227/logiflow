@@ -11,10 +11,13 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.socket.WebSocketHandler;
 import org.springframework.web.socket.server.HandshakeInterceptor;
 
+import java.util.Date;
 import java.util.Map;
 
 @Component
 public class JwtHandshakeInterceptor implements HandshakeInterceptor {
+    public static final String TOKEN_EXPIRES_AT_ATTR = "tokenExpiresAtEpochMs";
+
     private static final Logger logger = LoggerFactory.getLogger(JwtHandshakeInterceptor.class);
     private final JwtUtils jwtUtils;
 
@@ -55,6 +58,10 @@ public class JwtHandshakeInterceptor implements HandshakeInterceptor {
                     && isAllowedRole(role)) {
                 attributes.put("userId", userId);
                 attributes.put("userRole", role.trim().toUpperCase());
+                Date expiration = jwtUtils.extractExpiration(token);
+                if (expiration != null) {
+                    attributes.put(TOKEN_EXPIRES_AT_ATTR, expiration.getTime());
+                }
                 return true;
             }
         } catch (Exception e) {

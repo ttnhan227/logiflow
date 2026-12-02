@@ -171,4 +171,57 @@ class GpsTrackingControllerTest {
         verifyNoInteractions(messagingTemplate);
         assertNull(GpsTrackingController.getLatestLocation("driver_42", "99"));
     }
+
+    @Test
+    void receiveLocation_outOfOrderTimestamp_ignoredWithoutOverwritingOrBroadcasting() {
+        SimpMessageHeaderAccessor accessor = createHeaderAccessor("driver_42");
+
+        LocationMessage newer = new LocationMessage("driver_42", "trip_200", 10.7700, 106.7000, 2_000_000L);
+        LocationMessage acceptedNewer = controller.receiveLocation(newer, accessor);
+        assertNotNull(acceptedNewer);
+        assertEquals(2_000_000L, acceptedNewer.getTimestampMs());
+
+        // Older timestamp ping must be ignored: no state overwrite, no DB write, no broadcast
+        LocationMessage stale = new LocationMessage("driver_42", "trip_200", 10.1111, 106.1111, 1_999_000L);
+        assertNull(controller.receiveLocation(stale, accessor));
+
+        LocationMessage latest = GpsTrackingController.getLatestLocation("driver_42", "trip_200");
+        assertNotNull(latest);
+        assertEquals(10.7700, latest.getLatitude());
+        assertEquals(1, GpsTrackingController.getLocationHistory("driver_42", "trip_200").size());
+        verify(messagingTemplate, times(1)).convertAndSend(eq("/topic/trips/trip_200/location"), any(LocationMessage.class));
+
+        // Newer timestamp ping is accepted and updates latest
+        LocationMessage newest = new LocationMessage("driver_42", "trip_200", 10.7800, 106.7100, 2_001_000L);
+        assertNotNull(controller.receiveLocation(newest, accessor));
+        assertEquals(10.7800, GpsTrackingController.getLatestLocation("driver_42", "trip_200").getLatitude());
+        assertEquals(2, GpsTrackingController.getLocationHistory("driver_42", "trip_200").size());
+    }
+
+    @Test
+    void evictExpiredAndExcessEntries_removesStaleAndOldestKeys() {
+        SimpMessageHeaderAccessor accessor = createHeaderAccessor("driver_evict");
+
+        assertNotNull(controller.receiveLocation(new LocationMessage("driver_evict", "trip_1", 10.1, 106.1, 1_000L), accessor));
+        assertNotNull(controller.receiveLocation(new LocationMessage("driver_evict", "trip_2", 10.2, 106.2, 2_000L), accessor));
+        assertNotNull(controller.receiveLocation(new LocationMessage("driver_evict", "trip_3", 10.3, 106.3, 50_000L), accessor));
+        assertEquals(3, GpsTrackingController.getTrackedKeyCount());
+
+        // Cap to 2 keys -> oldest (trip_1 @ 1_000L) evicted
+        int excessEvicted = GpsTrackingController.evictExcessKeysIfNeeded(2);
+        assertEquals(1, excessEvicted);
+        assertEquals(2, GpsTrackingController.getTrackedKeyCount());
+        assertNull(GpsTrackingController.getLatestLocation("driver_evict", "trip_1"));
+        assertTrue(GpsTrackingController.getLocationHistory("driver_evict", "trip_1").isEmpty());
+        assertNotNull(GpsTrackingController.getLatestLocation("driver_evict", "trip_2"));
+        assertNotNull(GpsTrackingController.getLatestLocation("driver_evict", "trip_3"));
+
+        // TTL sweep at now=60_000L with ttl=15_000L -> trip_2 (age 58s) evicted, trip_3 (age 10s) kept
+        int ttlEvicted = GpsTrackingController.evictExpiredEntries(60_000L, 15_000L);
+        assertEquals(1, ttlEvicted);
+        assertEquals(1, GpsTrackingController.getTrackedKeyCount());
+        assertNull(GpsTrackingController.getLatestLocation("driver_evict", "trip_2"));
+        assertTrue(GpsTrackingController.getLocationHistory("driver_evict", "trip_2").isEmpty());
+        assertNotNull(GpsTrackingController.getLatestLocation("driver_evict", "trip_3"));
+    }
 }

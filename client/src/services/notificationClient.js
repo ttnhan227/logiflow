@@ -28,12 +28,21 @@ class NotificationClient {
 
     this.connectPromise = new Promise((resolve, reject) => {
       const socketUrl = `${backendBaseUrl}/ws/notifications`;
+      let settled = false;
+      let timeoutId = null;
+
+      const clearConnectTimer = () => {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      };
 
       // Determine topic based on user role
       const user = authService.getCurrentUser();
       const topic = user?.role === 'DISPATCHER' ? '/topic/dispatcher/notifications' : '/topic/admin/notifications';
 
-      this.client = new Client({
+      const client = new Client({
         webSocketFactory: () => new SockJS(socketUrl),
         connectHeaders: getStompConnectHeaders(),
         beforeConnect: () => {
@@ -46,6 +55,7 @@ class NotificationClient {
         heartbeatOutgoing: 4000,
 
         onConnect: () => {
+          clearConnectTimer();
           this.isConnected = true;
 
           // Clear any existing subscriptions before re-subscribing
@@ -66,7 +76,10 @@ class NotificationClient {
             console.error('STOMP client not connected when attempting to subscribe');
             this.isConnected = false;
             this.connectPromise = null;
-            reject(new Error('STOMP client not connected'));
+            if (!settled) {
+              settled = true;
+              reject(new Error('STOMP client not connected'));
+            }
             return;
           }
 
@@ -81,36 +94,58 @@ class NotificationClient {
 
           this.subscriptions.push(subscription);
           this.connectPromise = null;
-          resolve();
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
         },
 
         onStompError: (frame) => {
+          clearConnectTimer();
           console.error('STOMP error:', frame);
           this.isConnected = false;
+          this.subscriptions = [];
           this.connectPromise = null;
-          reject(frame);
+          if (!settled) {
+            settled = true;
+            reject(frame);
+          }
         },
 
         onDisconnect: () => {
           this.isConnected = false;
+          this.subscriptions = [];
           this.connectPromise = null;
         },
 
+        onWebSocketClose: () => {
+          this.isConnected = false;
+          this.subscriptions = [];
+        },
+
         onWebSocketError: (error) => {
+          clearConnectTimer();
           console.error('WebSocket error:', error);
           this.isConnected = false;
+          this.subscriptions = [];
           this.connectPromise = null;
-          reject(error);
+          if (!settled) {
+            settled = true;
+            reject(error);
+          }
         }
       });
 
-      this.client.activate();
+      this.client = client;
+      client.activate();
 
       // Timeout after 5 seconds if connection not established
-      setTimeout(() => {
-        if (!this.isConnected) {
+      timeoutId = setTimeout(() => {
+        if (!this.isConnected && !settled) {
+          settled = true;
           console.error('Connection timeout');
           this.connectPromise = null;
+          client.deactivate();
           reject(new Error('WebSocket connection timeout'));
         }
       }, 5000);

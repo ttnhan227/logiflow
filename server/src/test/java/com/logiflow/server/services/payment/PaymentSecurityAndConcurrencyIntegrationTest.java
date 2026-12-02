@@ -16,6 +16,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -28,6 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -122,8 +124,12 @@ class PaymentSecurityAndConcurrencyIntegrationTest {
         createPendingPayment(order, paypalOrderId);
 
         AtomicInteger captureCalls = new AtomicInteger(0);
+        AtomicBoolean txActiveDuringCapture = new AtomicBoolean(false);
         when(payPalService.capturePayment(paypalOrderId)).thenAnswer(inv -> {
             captureCalls.incrementAndGet();
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                txActiveDuringCapture.set(true);
+            }
             Thread.sleep(60);
             return Map.of("id", "TX-" + suffix, "status", "COMPLETED");
         });
@@ -155,6 +161,7 @@ class PaymentSecurityAndConcurrencyIntegrationTest {
         pool.shutdown();
 
         assertThat(captureCalls.get()).isEqualTo(1);
+        assertThat(txActiveDuringCapture.get()).isFalse();
         verify(payPalService, times(1)).capturePayment(paypalOrderId);
 
         Order reloadedOrder = orderRepository.findById(order.getOrderId()).orElseThrow();
@@ -244,5 +251,66 @@ class PaymentSecurityAndConcurrencyIntegrationTest {
                 .isEqualTo(Order.PaymentStatus.PENDING);
         assertThat(orderRepository.findById(orderB.getOrderId()).orElseThrow().getPaymentStatus())
                 .isEqualTo(Order.PaymentStatus.PENDING);
+    }
+
+    @Test
+    void externalPayPalAndSmtpCallsExecuteOutsideDatabaseTransactions() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        User customer = createCustomer(suffix);
+        Order order = createOrder(customer, new BigDecimal("230000"));
+        String tokenReq = "PP-NOTX-REQ-" + suffix;
+        String tokenRem = "PP-NOTX-REM-" + suffix;
+
+        AtomicBoolean txActiveDuringCreateOrder = new AtomicBoolean(false);
+        AtomicBoolean txActiveDuringRequestEmail = new AtomicBoolean(false);
+        AtomicBoolean txActiveDuringCapture = new AtomicBoolean(false);
+        AtomicBoolean txActiveDuringConfirmEmail = new AtomicBoolean(false);
+
+        when(payPalService.createPaymentOrder(eq(new BigDecimal("10.00")), eq("USD"), anyString()))
+                .thenAnswer(inv -> {
+                    if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                        txActiveDuringCreateOrder.set(true);
+                    }
+                    String desc = inv.getArgument(2);
+                    String id = desc.contains("Reminder") ? tokenRem : tokenReq;
+                    return Map.of(
+                            "id", id,
+                            "links", List.of(Map.of("rel", "approve", "href", "https://paypal.test/checkout/" + id))
+                    );
+                });
+        doAnswer(inv -> {
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                txActiveDuringRequestEmail.set(true);
+            }
+            return null;
+        }).when(emailService).sendPaymentRequestEmail(anyString(), anyString(), any(), any(), anyString());
+
+        when(payPalService.capturePayment(tokenReq)).thenAnswer(inv -> {
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                txActiveDuringCapture.set(true);
+            }
+            return Map.of("id", "TX-NOTX-" + suffix, "status", "COMPLETED");
+        });
+        when(payPalService.extractTransactionId(any())).thenReturn("TX-NOTX-" + suffix);
+        doAnswer(inv -> {
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                txActiveDuringConfirmEmail.set(true);
+            }
+            return null;
+        }).when(emailService).sendPaymentConfirmationEmail(anyString(), anyString(), any(), any(), anyString(), any());
+
+        paymentService.sendPaymentRequest(order.getOrderId());
+        paymentService.sendPaymentReminder(order.getOrderId());
+        paymentService.processPaymentCapture(tokenReq, order.getOrderId());
+
+        assertThat(txActiveDuringCreateOrder.get()).isFalse();
+        assertThat(txActiveDuringRequestEmail.get()).isFalse();
+        assertThat(txActiveDuringCapture.get()).isFalse();
+        assertThat(txActiveDuringConfirmEmail.get()).isFalse();
+
+        assertThat(orderRepository.findById(order.getOrderId()).orElseThrow().getPaymentStatus())
+                .isEqualTo(Order.PaymentStatus.PAID);
+        assertThat(paymentRepository.findByPaypalOrderId(tokenReq).orElseThrow().getPaymentStatus())
+                .isEqualTo(Payment.PaymentStatus.PAID);
     }
 }
