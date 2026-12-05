@@ -155,7 +155,10 @@ class GpsTrackingService {
     // Build WebSocket URL for GPS tracking - authenticate via STOMP CONNECT headers
     final baseUrl = ApiClient.baseUrl.replaceFirst('/api', '');
     String wsUrl;
-    if (baseUrl.startsWith('https://')) {
+    if (baseUrl.isEmpty) {
+      final wsScheme = Uri.base.scheme == 'https' ? 'wss' : 'ws';
+      wsUrl = '$wsScheme://${Uri.base.authority}/ws/tracking/websocket';
+    } else if (baseUrl.startsWith('https://')) {
       wsUrl = baseUrl.replaceFirst('https://', 'wss://') + '/ws/tracking/websocket';
     } else if (baseUrl.startsWith('http://')) {
       wsUrl = baseUrl.replaceFirst('http://', 'ws://') + '/ws/tracking/websocket';
@@ -193,9 +196,10 @@ class GpsTrackingService {
   }
 
   void _scheduleReconnect() {
+    if (!_isTracking) return;
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(const Duration(seconds: 5), () {
-      if (!_isWebSocketConnected) {
+      if (_isTracking && !_isWebSocketConnected) {
         print('Attempting to reconnect GPS WebSocket...');
         _connectWebSocket();
       }

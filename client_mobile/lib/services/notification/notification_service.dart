@@ -79,7 +79,10 @@ class NotificationService {
 
     // Normalize to ws://host:port/ws/notifications-native (Spring STOMP endpoint)
     String wsUrl;
-    if (baseUrl.startsWith('https://')) {
+    if (baseUrl.isEmpty) {
+      final wsScheme = Uri.base.scheme == 'https' ? 'wss' : 'ws';
+      wsUrl = '$wsScheme://${Uri.base.authority}/ws/notifications-native';
+    } else if (baseUrl.startsWith('https://')) {
       wsUrl = baseUrl.replaceFirst('https://', 'wss://') + '/ws/notifications-native';
     } else if (baseUrl.startsWith('http://')) {
       wsUrl = baseUrl.replaceFirst('http://', 'ws://') + '/ws/notifications-native';

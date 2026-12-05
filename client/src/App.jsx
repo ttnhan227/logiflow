@@ -214,7 +214,11 @@ function App() {
 
 
           {/* Dispatch routes with DispatchLayout */}
-        <Route element={<DispatchLayout />}>
+        <Route element={
+          <ProtectedRoute authReady={authReady} requiredRole="DISPATCHER">
+            <DispatchLayout />
+          </ProtectedRoute>
+        }>
           <Route path="/dispatch/orders" element={
             <ProtectedRoute authReady={authReady} requiredRole="DISPATCHER">
               <OrdersPage />
@@ -268,7 +272,11 @@ function App() {
         </Route>
 
         {/* Admin routes with AdminLayout (sidebar) */}
-        <Route element={<AdminSideNav />}>
+        <Route element={
+          <ProtectedRoute authReady={authReady} requiredRole="ADMIN">
+            <AdminSideNav />
+          </ProtectedRoute>
+        }>
           <Route path="/admin/dashboard" element={
             <ProtectedRoute authReady={authReady} requiredRole="ADMIN">
               <AdminDashboardPage />
@@ -371,6 +379,7 @@ function App() {
           <AuthRedirect authReady={authReady} /> :
           <LoginPage />
         } />
+        <Route path="/register" element={<Navigate to="/register/customer" replace />} />
         <Route path="/register/driver" element={<DriverRegisterPage />} />
         <Route path="/register/customer" element={<CustomerRegisterPage />} />
 

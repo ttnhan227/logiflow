@@ -24,13 +24,15 @@ const NotificationBell = () => {
     }
   }, []);
 
+  const isPrivilegedNotificationRole = (role) => role === 'ADMIN' || role === 'DISPATCHER';
+
   const getNotificationServiceForRole = (role) => {
     return role === 'DISPATCHER' ? dispatchNotificationService : notificationService;
   };
 
   const loadDbNotifications = useCallback(async (roleOverride) => {
     const roleToUse = roleOverride || userRole;
-    if (!roleToUse) return;
+    if (!isPrivilegedNotificationRole(roleToUse)) return;
 
     try {
       const service = getNotificationServiceForRole(roleToUse);
@@ -68,7 +70,7 @@ const NotificationBell = () => {
       setNotifications([]);
       setUnreadCount(0);
 
-      if (nextRole) {
+      if (isPrivilegedNotificationRole(nextRole)) {
         loadDbNotifications(nextRole);
       }
     };
@@ -97,6 +99,12 @@ const NotificationBell = () => {
   }, [realTimeNotifications, dbNotifications]);
 
   useEffect(() => {
+    const currentUser = authService.getCurrentUser();
+    const activeRole = userRole || currentUser?.role;
+    if (!isPrivilegedNotificationRole(activeRole)) {
+      return;
+    }
+
     notificationClient.connect()
       .then(() => {
         setIsConnected(true);
@@ -145,7 +153,7 @@ const NotificationBell = () => {
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, []);
+  }, [userRole]);
 
   useEffect(() => {
     loadDbNotifications();

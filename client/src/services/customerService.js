@@ -6,7 +6,8 @@ const getMyOrders = async () => {
 };
 
 const trackOrder = async (orderId) => {
-  const response = await api.get(`/customer/me/orders/${orderId}/track`);
+  const encodedId = encodeURIComponent(String(orderId).trim());
+  const response = await api.get(`/customer/me/orders/${encodedId}/track`);
   return response.data;
 };
 

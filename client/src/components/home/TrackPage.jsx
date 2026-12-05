@@ -30,20 +30,7 @@ export const TrackPage = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-
-  useEffect(() => {
-    const currentUser = authService.getCurrentUser();
-    setUser(currentUser);
-    if (currentUser && currentUser.role === 'CUSTOMER') {
-      fetchCustomerOrders();
-    }
-
-    const q = searchParams.get('tracking');
-    if (q) {
-      setTrackingCodeInput(q);
-      handleTrackOrder(q);
-    }
-  }, [searchParams]);
+  const [inputError, setInputError] = useState(false);
 
   const fetchCustomerOrders = async () => {
     setLoading(true);
@@ -57,20 +44,74 @@ export const TrackPage = () => {
     }
   };
 
+  useEffect(() => {
+    const syncUser = (nextUser) => {
+      const resolved = nextUser !== undefined ? nextUser : authService.getCurrentUser();
+      setUser(resolved);
+      if (resolved && resolved.role === 'CUSTOMER') {
+        fetchCustomerOrders();
+      } else {
+        setOrders([]);
+      }
+    };
+
+    syncUser();
+
+    const handleUserUpdated = (e) => {
+      syncUser(e?.detail ?? authService.getCurrentUser());
+    };
+    window.addEventListener('userUpdated', handleUserUpdated);
+
+    const q = searchParams.get('tracking');
+    if (q) {
+      setTrackingCodeInput(q);
+      handleTrackOrder(q);
+    }
+
+    return () => {
+      window.removeEventListener('userUpdated', handleUserUpdated);
+    };
+  }, [searchParams]);
+
   const handleTrackSubmit = (e) => {
     e.preventDefault();
-    if (trackingCodeInput.trim()) {
-      handleTrackOrder(trackingCodeInput.trim());
+    const trimmed = trackingCodeInput.trim();
+    if (!trimmed) {
+      setInputError(true);
+      setError('Please enter an order ID or tracking code to look up your shipment.');
+      return;
     }
+    setInputError(false);
+    handleTrackOrder(trimmed);
   };
 
   const handleTrackOrder = async (orderId) => {
-    setLoading(true);
+    const normalizedId = String(orderId ?? '').trim();
+    if (!normalizedId) {
+      setInputError(true);
+      setError('Please enter an order ID or tracking code to look up your shipment.');
+      return;
+    }
+
     setError('');
+    setInputError(false);
     setTrackingResult(null);
 
+    if (!authService.getCurrentUser()) {
+      setError('Please sign in to your LogiFlow account to view live shipment tracking details.');
+      return;
+    }
+
+    if (!/^\d+$/.test(normalizedId)) {
+      setInputError(true);
+      setError('Shipment code not found. Please enter a valid numeric Order ID and try again.');
+      return;
+    }
+
+    setLoading(true);
+
     try {
-      const data = await customerService.trackOrder(orderId);
+      const data = await customerService.trackOrder(normalizedId);
       setTrackingResult({
         trackingNumber: data.orderId,
         status: data.orderStatus,
@@ -100,40 +141,11 @@ export const TrackPage = () => {
       });
       setIsModalOpen(true);
     } catch (err) {
-      if (
-        orderId === '1' ||
-        orderId.toUpperCase().includes('LF-') ||
-        orderId.toLowerCase().includes('demo') ||
-        !authService.getCurrentUser()
-      ) {
-        setTrackingResult({
-          trackingNumber: orderId || 'LF-VN-0001',
-          status: 'IN_TRANSIT',
-          tripStatus: 'IN_PROGRESS',
-          estimatedPickupTime: '2026-08-27T08:00:00Z',
-          estimatedDeliveryTime: '2026-08-28T16:30:00Z',
-          actualPickupTime: '2026-08-27T08:15:00Z',
-          driverName: 'Tran Van Bao',
-          driverPhone: '+84 901 234 567',
-          vehiclePlate: '51C-892.41',
-          vehicleType: 'Heavy Container Truck (15 Ton)',
-          warehouseName: 'Cat Lai Port Logistics Hub',
-          terminalName: 'Tan Cang Logistics Center',
-          containerNumber: 'TRHU-948271-0',
-          statusHistory: [
-            { status: 'ORDER_PLACED', timestamp: '2026-08-26T14:20:00Z', notes: 'Electronic manifest created' },
-            { status: 'DISPATCHED', timestamp: '2026-08-27T07:45:00Z', notes: 'Assigned to Linehaul Corridor #1A' },
-            { status: 'PICKED_UP', timestamp: '2026-08-27T08:15:00Z', notes: 'Loaded at Cat Lai Terminal' },
-            { status: 'IN_TRANSIT', timestamp: '2026-08-27T10:30:00Z', notes: 'En route along QL1A Highway' },
-          ],
-        });
-        setIsModalOpen(true);
-      } else {
-        setError(
-          err?.response?.data?.error ||
-            'Shipment code not found. Please verify your order number and try again.'
-        );
-      }
+      setError(
+        err?.response?.data?.error ||
+          err?.message ||
+          'Shipment code not found. Please verify your order number and try again.'
+      );
     } finally {
       setLoading(false);
     }
@@ -178,11 +190,17 @@ export const TrackPage = () => {
       <section className="container">
         <Card style={{ padding: '28px', backgroundColor: 'var(--color-white)', border: '1px solid var(--border-default)' }}>
           <form onSubmit={handleTrackSubmit} style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-            <div style={{ flex: 1, minWidth: '280px' }}>
+            <div style={{ flex: 1, minWidth: 'min(100%, 280px)' }}>
               <Input
                 placeholder="Enter Order ID or tracking code (e.g. 101, ORD-9921)..."
+                aria-label="Order ID or tracking code"
+                aria-invalid={inputError ? 'true' : 'false'}
                 value={trackingCodeInput}
-                onChange={(e) => setTrackingCodeInput(e.target.value)}
+                onChange={(e) => {
+                  setTrackingCodeInput(e.target.value);
+                  if (inputError) setInputError(false);
+                  if (error) setError('');
+                }}
                 leftIcon={<LuSearch size={16} />}
               />
             </div>
